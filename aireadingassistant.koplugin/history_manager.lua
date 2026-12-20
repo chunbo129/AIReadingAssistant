@@ -4,9 +4,19 @@ local util = require("util")
 local HistoryManager = {}
 
 function HistoryManager:getHistoryPath()
-    local settings_dir = "."
-    if util and util.getSettingsDir then
-        settings_dir = util.getSettingsDir()
+    local settings_dir = nil
+    local ok, ds = pcall(require, "datastorage")
+    if ok and ds and ds.getSettingsDir then
+        settings_dir = ds:getSettingsDir()
+    end
+    if not settings_dir then
+        local ok_u, util = pcall(require, "util")
+        if ok_u and util and util.getSettingsDir then
+            settings_dir = util.getSettingsDir()
+        end
+    end
+    if not settings_dir then
+        settings_dir = "settings"
     end
     return settings_dir .. "/aireadingassistant_history.json"
 end
@@ -37,13 +47,17 @@ end
 function HistoryManager:loadHistory()
     local path = self:getHistoryPath()
     local f = io.open(path, "r")
+    if not f then
+        -- Fallback check for root directory (Kindle legacy path)
+        f = io.open("./aireadingassistant_history.json", "r")
+    end
     if not f then return {} end
     local content = f:read("*a")
     f:close()
     
     if not content or content == "" then return {} end
     local success, res = pcall(json.decode, content)
-    if success then return res else return {} end
+    if success and type(res) == "table" then return res else return {} end
 end
 
 return HistoryManager

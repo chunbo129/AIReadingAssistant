@@ -270,6 +270,24 @@ function SettingsMenu.getMenu(CONFIGURATION, on_change_callback)
       },
       {
         text_func = function()
+          local disabled = CONFIGURATION.disable_thinking
+          if disabled == nil then disabled = true end
+          return _("关闭深度思考(响应更快): ") .. (disabled and _("开启") or _("关闭"))
+        end,
+        checked_func = function()
+          local disabled = CONFIGURATION.disable_thinking
+          if disabled == nil then disabled = true end
+          return disabled
+        end,
+        keep_menu_open = true,
+        callback = function(touchmenu)
+          local disabled = CONFIGURATION.disable_thinking
+          if disabled == nil then disabled = true end
+          save_and_notify({ disable_thinking = not disabled }, touchmenu)
+        end,
+      },
+      {
+        text_func = function()
           return _("自动扩展整句: ") .. (CONFIGURATION.auto_expand_to_sentence and _("开启") or _("关闭"))
         end,
         checked_func = function()

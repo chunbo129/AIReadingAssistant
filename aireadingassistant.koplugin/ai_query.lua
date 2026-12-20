@@ -22,7 +22,6 @@ local https = require("ssl.https")
 local http = require("socket.http")
 local ltn12 = require("ltn12")
 local json = require("json")
-local PRESETS = require("presets")
 
 local function isGeminiEndpoint(url)
   return url:match("generativelanguage%.googleapis%.com") ~= nil
@@ -61,11 +60,19 @@ local function formatGeminiRequest(message_history)
   }
 end
 
-local function formatOpenAIRequest(message_history, model)
-  return {
+local function formatOpenAIRequest(message_history, model, disable_thinking)
+  local body = {
     model = model,
     messages = message_history
   }
+  -- 关闭深度思考（思维链）。
+  -- 豆包/DeepSeek 等模型默认开启 thinking，会先花十几秒输出 reasoning token
+  -- 再给答案，而这些任务（翻译/拆句/语法）并不需要推理。实测 11.6s -> 1.0s。
+  -- 不支持该参数的服务商会忽略它，不会报错。
+  if disable_thinking then
+    body.thinking = { type = "disabled" }
+  end
+  return body
 end
 
 local function parseGeminiResponse(response)
@@ -82,34 +89,112 @@ local function parseOpenAIResponse(response)
   error("Invalid OpenAI response format: " .. json.encode(response))
 end
 
-local function queryAI(message_history)
-  local provider = CONFIGURATION and CONFIGURATION.current_provider or "DeepSeek (官方)"
+-- Model names that were shipped in older presets but do not exist upstream.
+-- A settings file saved before the fix can still carry these, which would turn
+-- every request into a 404. Map them onto a name that is known to work.
+local MODEL_ALIASES = {
+  ["doubao-seed-2-0-lite"] = "doubao-seed-2-0-lite-260215",
+  ["THUDM/glm-4-9b-chat"] = "Qwen/Qwen2.5-7B-Instruct",
+  ["deepseek-v4-flash"] = "deepseek-flash",
+}
 
-  -- Determine API endpoint url
-  local api_url = ""
-  if provider == "自定义" then
-    api_url = CONFIGURATION and CONFIGURATION.custom_endpoint or "https://api.openai.com/v1/chat/completions"
-  else
-    for _, preset in ipairs(PRESETS) do
+-- Resolve the endpoint of a provider from the preset table.
+-- "自定义" has no preset endpoint, so it falls back to custom_endpoint.
+local function endpointForProvider(provider)
+  local ok, presets = pcall(require, "presets")
+  if ok and presets then
+    for _, preset in ipairs(presets) do
       if preset.name == provider then
-        api_url = preset.api_endpoint
-        break
+        if preset.api_endpoint and preset.api_endpoint ~= "" then
+          return preset.api_endpoint
+        end
       end
     end
   end
+  return CONFIGURATION.custom_endpoint
+end
 
-  local api_key_value = CONFIGURATION and CONFIGURATION.provider_keys and CONFIGURATION.provider_keys[provider] or ""
-  local model = CONFIGURATION and CONFIGURATION.provider_models and CONFIGURATION.provider_models[provider] or "deepseek-v4-flash"
+-- Resolve the active key / model / endpoint from the current provider.
+-- Legacy flat fields are only consulted for "自定义" and for settings files
+-- written before current_provider existed.
+local function resolveCredentials()
+  if not CONFIGURATION then
+    return {
+      key = api_key,
+      endpoint = "https://api.openai.com/v1/chat/completions",
+      model = "gpt-4-mini",
+    }
+  end
+  local provider = CONFIGURATION.current_provider
 
-  -- Fallbacks for backward compatibility
-  if api_key_value == "" and CONFIGURATION and CONFIGURATION.api_key then
-    api_key_value = CONFIGURATION.api_key
+  if not provider then
+    -- Legacy-only configuration.
+    return {
+      key = CONFIGURATION.api_key or api_key,
+      endpoint = CONFIGURATION.api_endpoint or "https://api.openai.com/v1/chat/completions",
+      model = CONFIGURATION.model or "gpt-4-mini",
+    }
   end
-  if model == "custom-model" and CONFIGURATION and CONFIGURATION.model then
-    model = CONFIGURATION.model
+
+  local keys = CONFIGURATION.provider_keys or {}
+  local models = CONFIGURATION.provider_models or {}
+  local key = keys[provider]
+  local model = models[provider]
+
+  -- Never fall back to the legacy api_key here. That field holds whatever key
+  -- was last written by an older version and may belong to a different provider,
+  -- so pairing it with this provider's endpoint would always fail with a 401 and
+  -- be far harder to diagnose than an explicit missing-key message.
+  -- "自定义" also has no legacy fallback: the settings menu writes the key into
+  -- provider_keys["自定义"] like it does for every other provider.
+  if type(key) ~= "string" then
+    key = ""
   end
-  if provider == "自定义" and (api_url == "" or api_url == "https://api.openai.com/v1/chat/completions") and CONFIGURATION and CONFIGURATION.api_endpoint then
-    api_url = CONFIGURATION.api_endpoint
+  if not model then
+    -- Prefer the provider's own preset default. Falling straight to the legacy
+    -- model would send e.g. a doubao name to qwen's endpoint, which always 404s.
+    model = ""
+    if type(provider) == "string" then
+      local ok2, presets2 = pcall(require, "presets")
+      if ok2 and presets2 then
+        for _, p in ipairs(presets2) do
+          if p.name == provider and p.default_model then
+            model = p.default_model
+            break
+          end
+        end
+      end
+    end
+    if model == "" then
+      model = CONFIGURATION.model or "gpt-4-mini"
+    end
+  end
+  model = MODEL_ALIASES[model] or model
+
+  return {
+    key = key,
+    endpoint = endpointForProvider(provider),
+    model = model,
+  }
+end
+
+local function queryAI(message_history)
+  local cred = resolveCredentials()
+  local api_key_value = cred.key
+  local api_url = cred.endpoint
+  local model = cred.model
+  local provider_name = CONFIGURATION and CONFIGURATION.current_provider or "API"
+
+  if not api_key_value or api_key_value == "" then
+    error("未设置 " .. provider_name .. " 的 API 密钥，请到插件菜单中填写")
+  end
+  if not api_url or api_url == "" then
+    error("未设置 " .. provider_name .. " 的接口地址，请到插件菜单中填写")
+  end
+
+  local disable_thinking = CONFIGURATION.disable_thinking
+  if disable_thinking == nil then
+    disable_thinking = true  -- default on: these tasks never benefit from reasoning
   end
 
   -- Determine whether to use http or https
@@ -117,13 +202,13 @@ local function queryAI(message_history)
 
   -- Determine if we're using Gemini API
   local isGemini = isGeminiEndpoint(api_url)
-  
+
   -- Format request body based on API type
   local requestBodyTable
   if isGemini then
     requestBodyTable = formatGeminiRequest(message_history)
   else
-    requestBodyTable = formatOpenAIRequest(message_history, model)
+    requestBodyTable = formatOpenAIRequest(message_history, model, disable_thinking)
   end
 
   -- Encode the request body as JSON

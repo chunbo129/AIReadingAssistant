@@ -25,6 +25,10 @@ local InfoMessage = require("ui/widget/infomessage")
 local MovableContainer = require("ui/widget/container/movablecontainer")
 local Notification = require("ui/widget/notification")
 local ScrollTextWidget = require("ui/widget/scrolltextwidget")
+local ok_html_widget, ScrollHtmlWidget = pcall(require, "ui/widget/scrollhtmlwidget")
+if not ok_html_widget then
+  ScrollHtmlWidget = nil
+end
 local Size = require("ui/size")
 local TitleBar = require("ui/widget/titlebar")
 local UIManager = require("ui/uimanager")
@@ -38,6 +42,9 @@ local Screen = Device.screen
 local AICompanionViewer = FocusManager:extend {
   title = nil,
   text = nil,
+  html_body = nil,
+  html_css = nil,
+  font_size = nil,
   width = nil,
   height = nil,
   buttons_table = nil,
@@ -61,10 +68,10 @@ local AICompanionViewer = FocusManager:extend {
   title_face = nil,               -- use default from TitleBar
   title_multilines = nil,         -- see TitleBar for details
   title_shrink_font_to_fit = nil, -- see TitleBar for details
-  text_face = Font:getFace("x_smallinfofont"),
+  text_face = Font:getFace("smallinfofont"),
   fgcolor = Blitbuffer.COLOR_BLACK,
   text_padding = Size.padding.large,
-  text_margin = Size.margin.small,
+  text_margin = Size.margin.default,
   button_padding = Size.padding.default,
   -- Bottom row with Close, Find buttons. Also added when no caller's buttons defined.
   add_default_buttons = nil,
@@ -228,7 +235,7 @@ function AICompanionViewer:init()
     text = "⇱",
     id = "top",
     callback = function()
-      self.scroll_text_w:scrollToTop()
+      self:_scrollToTop()
     end,
     hold_callback = self.default_hold_callback,
     allow_hold_when_disabled = true,
@@ -237,7 +244,7 @@ function AICompanionViewer:init()
     text = "⇲",
     id = "bottom",
     callback = function()
-      self.scroll_text_w:scrollToBottom()
+      self:_scrollToBottom()
     end,
     hold_callback = self.default_hold_callback,
     allow_hold_when_disabled = true,
@@ -261,22 +268,56 @@ function AICompanionViewer:init()
   }
 
   local textw_height = self.height - titlebar:getHeight() - self.button_table:getSize().h
+  local content_w = self.width - 2 * self.text_padding - 2 * self.text_margin
+  local content_h = textw_height - 2 * self.text_padding - 2 * self.text_margin
 
-  self.scroll_text_w = ScrollTextWidget:new {
-    text = self.text,
-    face = self.text_face,
-    fgcolor = self.fgcolor,
-    width = self.width - 2 * self.text_padding - 2 * self.text_margin,
-    height = textw_height - 2 * self.text_padding - 2 * self.text_margin,
-    dialog = self,
-    alignment = self.alignment,
-    justified = self.justified,
-    lang = self.lang,
-    para_direction_rtl = self.para_direction_rtl,
-    auto_para_direction = self.auto_para_direction,
-    alignment_strict = self.alignment_strict,
-    scroll_callback = self._buttons_scroll_callback,
-  }
+  if self.html_body and ScrollHtmlWidget then
+    self._use_html = true
+    local base_font_size = self.font_size
+      or (G_reader_settings and G_reader_settings:readSetting("dict_font_size"))
+      or 20
+    if base_font_size < 18 then base_font_size = 18 end
+    if base_font_size > 28 then base_font_size = 28 end
+
+    self.scroll_text_w = ScrollHtmlWidget:new {
+      html_body = self.html_body,
+      css = self.html_css or self:getEinkCss(),
+      default_font_size = Screen:scaleBySize(base_font_size),
+      width = content_w,
+      height = content_h,
+      dialog = self,
+      highlight_text_selection = true,
+    }
+    -- Wrap scroll methods so top/bottom buttons stay in sync on tap/swipe/key page turns
+    local orig_scrollText = self.scroll_text_w.scrollText
+    self.scroll_text_w.scrollText = function(widget, direction)
+      orig_scrollText(widget, direction)
+      self:_updateHtmlScrollButtons()
+    end
+    local orig_scrollToRatio = self.scroll_text_w.scrollToRatio
+    self.scroll_text_w.scrollToRatio = function(widget, ratio)
+      orig_scrollToRatio(widget, ratio)
+      self:_updateHtmlScrollButtons()
+    end
+    self:_updateHtmlScrollButtons()
+  else
+    self._use_html = false
+    self.scroll_text_w = ScrollTextWidget:new {
+      text = self.text,
+      face = self.text_face,
+      fgcolor = self.fgcolor,
+      width = content_w,
+      height = content_h,
+      dialog = self,
+      alignment = self.alignment,
+      justified = self.justified,
+      lang = self.lang,
+      para_direction_rtl = self.para_direction_rtl,
+      auto_para_direction = self.auto_para_direction,
+      alignment_strict = self.alignment_strict,
+      scroll_callback = self._buttons_scroll_callback,
+    }
+  end
   self.textw = FrameContainer:new {
     padding = self.text_padding,
     margin = self.text_margin,
@@ -477,11 +518,109 @@ function AICompanionViewer:handleTextSelection(text, hold_duration, start_idx, e
   -- Removed clipboard functionality since we're using direct note saving
 end
 
-function AICompanionViewer:update(new_text, new_response)
+function AICompanionViewer:getEinkCss()
+  return [[
+    @page {
+      margin: 0;
+      font-family: 'Noto Sans';
+    }
+    body {
+      margin: 0;
+      padding: 0;
+      line-height: 1.62;
+      color: #000000;
+    }
+    .ai-conversation {
+      margin: 0;
+      padding: 0;
+    }
+    .msg-user {
+      margin: 0 0 0.85em 0;
+      padding: 0.5em 0.75em;
+      border-left: 0.22em solid #000000;
+      background-color: #f0f0f0;
+    }
+    .msg-ai {
+      margin: 0 0 0.6em 0;
+      padding: 0.1em 0;
+    }
+    .role-tag {
+      font-size: 0.85em;
+      font-weight: bold;
+      color: #000000;
+      margin: 0 0 0.35em 0;
+    }
+    .role-ai {
+      border-bottom: 0.06em solid #888888;
+      padding-bottom: 0.2em;
+      margin-bottom: 0.55em;
+    }
+    .msg-body p {
+      margin: 0 0 0.6em 0;
+    }
+    .msg-body p:last-child {
+      margin-bottom: 0;
+    }
+    .sub-heading {
+      font-weight: bold;
+      margin: 0.7em 0 0.35em 0;
+    }
+    .field-label {
+      font-weight: bold;
+    }
+    ul, ol {
+      margin: 0.25em 0 0.65em 0;
+      padding: 0 0 0 1.5em;
+    }
+    li {
+      margin: 0 0 0.35em 0;
+    }
+    hr.turn-sep {
+      border: 0;
+      border-top: 0.08em solid #444444;
+      margin: 1.0em 0;
+    }
+  ]]
+end
+
+function AICompanionViewer:_updateHtmlScrollButtons()
+  if not self._use_html or not self.scroll_text_w or not self.scroll_text_w.htmlbox_widget then
+    return
+  end
+  local hw = self.scroll_text_w.htmlbox_widget
+  local page_num = hw.page_number or 1
+  local page_count = hw.page_count or 1
+  local low = (page_count <= 1) and 0 or ((page_num - 1) / page_count)
+  local high = (page_count <= 1) and 1 or (page_num / page_count)
+  if self._buttons_scroll_callback then
+    self._buttons_scroll_callback(low, high)
+  end
+end
+
+function AICompanionViewer:_scrollToTop()
+  if self._use_html then
+    self.scroll_text_w:scrollToRatio(0)
+  else
+    self.scroll_text_w:scrollToTop()
+  end
+end
+
+function AICompanionViewer:_scrollToBottom()
+  if self._use_html then
+    self.scroll_text_w:scrollToRatio(1)
+  else
+    self.scroll_text_w:scrollToBottom()
+  end
+end
+
+function AICompanionViewer:update(new_text, new_response, new_html_body)
   UIManager:close(self)
   local updated_viewer = AICompanionViewer:new {
     title = self.title,
     text = new_text,
+    html_body = new_html_body,
+    html_css = self.html_css,
+    font_size = self.font_size,
     width = self.width,
     height = self.height,
     buttons_table = self.buttons_table,
@@ -491,7 +630,7 @@ function AICompanionViewer:update(new_text, new_response)
     latest_response = new_response or self.latest_response,  -- Use new response if provided
     disable_save_note = self.disable_save_note,
   }
-  updated_viewer.scroll_text_w:scrollToBottom()
+  updated_viewer:_scrollToBottom()
   UIManager:show(updated_viewer)
 end
 
